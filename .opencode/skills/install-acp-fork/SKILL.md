@@ -23,13 +23,19 @@ installeert deze skill meteen mee.
    ```
 
    Voor een specifieke versie: replace `latest/download` met `download/<tag>`. PowerShell
-   kan `-Version` niet meegeven via `irm | iex` — gebruik daar de scriptblock-vorm die
-   `install.ps1` zelf print; in bash: `install.sh | bash -s -- <tag>`.
+   kan `-Version` niet meegeven via `irm | iex` — gebruik daar de scriptblock-vorm:
+
+   ```powershell
+   & ([scriptblock]::Create((irm https://github.com/flupkede/opencode/releases/download/<tag>/install.ps1))) -Version <tag>
+   ```
+
+   In bash: `install.sh | bash -s -- <tag>`.
 
 2. Controleer de installatie: run `~/.opencode/fork/opencode-acp --version` (PowerShell:
    `& "$HOME\.opencode\fork\opencode-acp.exe" --version`). De output moet een versie tonen.
 
-3. Zet Zed erop: voeg in `~/.config/zed/settings.json` het `agent_servers`-item toe dat het
+3. Zet Zed erop: voeg in Zed's `settings.json` (`%APPDATA%\Zed\settings.json` op Windows,
+   `~/.config/zed/settings.json` op Linux/macOS) het `agent_servers`-item toe dat het
    script print (command = het absolute pad naar `opencode-acp`, args `["acp"]`). Herlaad Zed.
 
 4. Eerste keer: inloggen hoeft maar één keer en deelt de provider-credentials met de gewone

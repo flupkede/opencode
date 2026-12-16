@@ -49,7 +49,7 @@ try {
 
   Write-Host "Installed $($dest) (SHA256 verified)."
   Write-Host ""
-  Write-Host "Zed (~/.config/zed/settings.json):"
+  Write-Host "Zed ($env:APPDATA\Zed\settings.json):"
   Write-Host '"agent_servers": {'
   Write-Host '  "OpenCode (fork)": {'
   Write-Host ('    "command": "{0}",' -f ($dest -replace '\\', '/'))
