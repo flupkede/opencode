@@ -53,7 +53,9 @@ installeert deze skill meteen mee.
 ## Regels
 
 - Draai nooit `opencode-acp upgrade`: die kan de fork-binary overschrijven met een officiële
-  release. Bijwerken = dit script opnieuw draaien.
+  release. Bijwerken = dit script opnieuw draaien. Draait de agent nog (Zed open), dan zet
+  het script de oude binary aan de kant als `opencode-acp.exe.old` en zet de nieuwe erin;
+  herlaad Zed daarna.
 - De fork-build leest en schrijft dezelfde sessions/config als de officiële opencode. Grote
   versie-afstand kan sessions ontoegankelijk maken; daarom alleen recent-gebouwde releases.
 - Windows-helpers in de fork-build zijn niet ondertekend; SmartScreen kan een waarschuwing

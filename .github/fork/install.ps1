@@ -37,10 +37,17 @@ try {
 
   New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
   $dest = Join-Path $InstallDir "opencode-acp.exe"
+  $old = "$dest.old"
+  # A running exe cannot be deleted or overwritten, but it CAN be renamed. So when the
+  # fork agent is still running (Zed), park the locked binary as .old and move the new
+  # one in; the next install removes the parked file once it is unlocked.
+  Remove-Item $old -Force -ErrorAction SilentlyContinue
   try {
     Move-Item -Force (Join-Path $temp $asset) $dest
   } catch {
-    throw "Could not replace $dest — the fork agent is probably still running (Zed). Close Zed or stop opencode-acp, then re-run the installer. ($_)"
+    Move-Item $dest $old
+    Move-Item -Force (Join-Path $temp $asset) $dest
+    Write-Host "The previous binary was still running (Zed); it is parked at $old and will be removed on the next install."
   }
 
   $skillDir = Join-Path $HOME ".config\opencode\skills\install-acp-fork"
