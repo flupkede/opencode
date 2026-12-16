@@ -1,0 +1,96 @@
+name: fork-release
+
+# Fork release: builds the CLI for the targets colleagues use and attaches the binaries
+# plus the install scripts to a GitHub Release on this fork. Triggered by pushing a
+# fork-v* tag. Not part of the official release pipeline (release.yml is gated to
+# anomalyco/opencode): no signing, no npm, no R2 — unsigned binaries, GitHub Releases only.
+
+on:
+  push:
+    tags: ["fork-v*"]
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+          - target: linux-x64
+          - target: darwin-arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      # Cross-compile: every target builds from Linux, as release.yml's build-cli does.
+      # Bare target: build.ts prepends the "opencode-" prefix itself.
+      OPENCODE_TARGET: ${{ matrix.target }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up Bun
+        uses: ./.github/actions/setup-bun
+      - id: bun-version
+        name: Resolve Bun version
+        run: echo "version=$(node -p "require('./package.json').packageManager.split('@')[1]")" >> "$GITHUB_OUTPUT"
+      # Windows builds embed the staged helpers (rg.exe, opencode-pty.exe); on this fork they are
+      # unsigned. The staging script refuses to run while OPENCODE_SIGNED_HELPERS_DIR is set.
+      - name: Stage Windows helpers
+        if: matrix.target == 'windows-x64'
+        run: bun packages/cli/script/stage-windows-helpers.ts --outdir="$RUNNER_TEMP/windows-helpers"
+      - name: Build
+        working-directory: packages/cli
+        run: bun run build && rm -rf dist/.bun
+        env:
+          BUN_COMPILE_RELEASE: bun-v${{ steps.bun-version.outputs.version }}
+          GH_TOKEN: ${{ github.token }} # read-only; raises the rate limit for the pinned Bun release download
+          OPENCODE_SIGNED_HELPERS_DIR: ${{ matrix.target == 'windows-x64' && format('{0}/windows-helpers', runner.temp) || '' }}
+      - name: Stage asset
+        run: |
+          mkdir -p "$RUNNER_TEMP/asset"
+          EXE=${{ matrix.target == 'windows-x64' && '.exe' || '' }}
+          cp "packages/cli/dist/cli-${{ matrix.target }}/bin/opencode$EXE" "$RUNNER_TEMP/asset/opencode-${{ matrix.target }}$EXE"
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: asset-opencode-${{ matrix.target }}
+          path: ${{ runner.temp }}/asset
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: asset-*
+          path: assets
+          merge-multiple: true
+      - name: Collect install scripts
+        run: |
+          cp .github/fork/install.ps1 .github/fork/install.sh assets/
+          cp .opencode/skills/install-acp-fork/SKILL.md assets/SKILL.md
+      - name: Checksums
+        run: cd assets && sha256sum opencode-* install.* SKILL.md > SHA256SUMS
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" assets/* --clobber
