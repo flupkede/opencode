@@ -85,6 +85,62 @@ jobs:
         run: |
           cp .github/fork/install.ps1 .github/fork/install.sh assets/
           cp .opencode/skills/install-acp-fork/SKILL.md assets/SKILL.md
+          # The colleague-facing README is written here, not committed: it lives only as a
+          # release asset, so nothing fork-specific lands in the upstream tree.
+          cat > assets/README.md <<'EOF'
+          # OpenCode fork build (ACP fixes)
+
+          Eigen build van opencode met ACP-fixes voor Zed, side-by-side naast de officiële
+          installatie. Je gewone opencode blijft werken en wordt niet aangeraakt.
+
+          ## Installeren (Windows, PowerShell)
+
+          ```
+          irm https://github.com/flupkede/opencode/releases/latest/download/install.ps1 | iex
+          ```
+
+          ## Installeren (Linux / macOS)
+
+          ```
+          curl -fsSL https://github.com/flupkede/opencode/releases/latest/download/install.sh | bash
+          ```
+
+          Het script verifieert de SHA256, zet de binary in `~/.opencode/fork/`, haalt de
+          install-skill binnen en print het Zed-configblok met jouw pad.
+
+          ## Zed
+
+          Zet het geprinte blok in je `settings.json` (`%APPDATA%\Zed\settings.json` op
+          Windows, `~/.config/zed/settings.json` op Linux/macOS):
+
+          ```json
+          "agent_servers": {
+            "OpenCode (fork)": {
+              "command": "<pad uit de installer-output>",
+              "args": ["acp"]
+            }
+          }
+          ```
+
+          ## Eerste keer inloggen
+
+          Een keer `opencode auth login` draaien: de fork deelt de login met je gewone
+          opencode, dus als je daar al ingelogd bent hoef je niets opnieuw in te vullen.
+
+          ## Bijwerken
+
+          Het install-commando hierboven opnieuw draaien. Mag terwijl Zed open staat: de
+          oude binary wordt aan de kant gezet als `opencode-acp.exe.old` en verdwijnt bij
+          de volgende install. Herlaad Zed daarna.
+
+          ## Regels
+
+          - Draai nooit `opencode-acp upgrade`: die vervangt de fork door de officiële release.
+          - De fork deelt sessions en config met de officiële opencode.
+          - Windows-helpers zijn niet ondertekend; SmartScreen mag je toelaten.
+          - `opencode-acp` direct in een terminal lijkt te hangen: normaal, het proces wacht
+            op ACP-berichten. Start het vanuit Zed.
+          EOF
       - name: Checksums
         run: cd assets && sha256sum opencode-* install.* SKILL.md > SHA256SUMS
       - name: Release
