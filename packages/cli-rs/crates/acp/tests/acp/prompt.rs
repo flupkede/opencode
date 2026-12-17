@@ -6,10 +6,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::wire::{
-    Hook, PromptCall, Wire, WireOptions, assert_matches, command_events, delivered, durable_event, ephemeral_event,
-    events, failed, file_diff, interrupted, json_response, lock, make_session, reasoning_delta, review_command,
-    shell_notice, start_session, start_wire, step_ended, succeeded, text_delta, tokens, tool_called, tool_failed,
-    tool_progress, tool_started, tool_succeeded, trimmed, turn, usage,
+    Hook, PromptCall, ShellCall, Wire, WireOptions, assert_matches, command_events, delivered, durable_event,
+    ephemeral_event, events, failed, file_diff, interrupted, json_response, lock, make_session, reasoning_delta,
+    review_command, shell_ended, shell_notice, shell_started, start_session, start_wire, step_ended, succeeded,
+    text_delta, tokens, tool_called, tool_failed, tool_progress, tool_started, tool_succeeded, trimmed, turn, usage,
 };
 
 fn lost() -> Value {
@@ -65,6 +65,86 @@ fn summary(update: &Value) -> Value {
     let update = &update["update"];
     let id = update.get("toolCallId").or_else(|| update.get("messageId")).cloned().unwrap_or(Value::Null);
     json!([update["sessionUpdate"], id, update.get("status").cloned().unwrap_or(Value::Null)])
+}
+
+// A `!command` prompt runs through the session's shell endpoint instead of a model prompt, and its
+// output reaches the client as a completed tool call.
+#[tokio::test]
+async fn a_bang_prompt_runs_as_a_user_shell_command() {
+    let acp = start_session(
+        WireOptions {
+            on_shell: Some(Arc::new(|call: ShellCall| {
+                let session = call.session_id.clone();
+                let command = call.command.clone();
+                Box::pin(async move {
+                    vec![
+                        shell_started(&session, "shell_test", &command),
+                        shell_ended(&session, "shell_test", &command, 0.0, "hello from shell"),
+                    ]
+                })
+            })),
+            ..WireOptions::default()
+        },
+        json!({}),
+    )
+    .await;
+    let response = acp.begin_prompt("! echo hi").await.unwrap();
+    assert_eq!(response["stopReason"], json!("end_turn"));
+
+    let state = acp.server.state();
+    assert!(state.prompts().is_empty(), "no model prompt may be submitted");
+    let shells: Vec<_> = state.submissions.iter().filter(|item| item["kind"] == "shell").cloned().collect();
+    assert_eq!(shells.len(), 1);
+    assert_eq!(shells[0]["command"], json!("echo hi"));
+
+    let updates = acp.turn_updates();
+    let pending =
+        updates.iter().find(|item| item["update"]["sessionUpdate"] == "tool_call").expect("pending tool call");
+    assert_eq!(pending["update"]["title"], json!("echo hi"));
+    assert_eq!(pending["update"]["kind"], json!("execute"));
+    let completed =
+        updates.iter().find(|item| item["update"]["sessionUpdate"] == "tool_call_update").expect("completed tool call");
+    assert_eq!(completed["update"]["status"], json!("completed"));
+    assert_eq!(completed["update"]["content"][0]["content"]["text"], json!("hello from shell"));
+}
+
+// A background shell's ended event from an earlier turn must not complete the `!` call: only a shell
+// this call started (its started event, or a matching command before that arrives) may.
+#[tokio::test]
+async fn a_foreign_shell_end_does_not_complete_a_bang_call() {
+    let acp = start_session(
+        WireOptions {
+            on_shell: Some(Arc::new(|call: ShellCall| {
+                let session = call.session_id.clone();
+                let command = call.command.clone();
+                Box::pin(async move {
+                    vec![
+                        shell_ended(&session, "shell_background", "other-command", 0.0, "background output"),
+                        shell_started(&session, "shell_test", &command),
+                        shell_ended(&session, "shell_test", &command, 0.0, "hello from shell"),
+                    ]
+                })
+            })),
+            ..WireOptions::default()
+        },
+        json!({}),
+    )
+    .await;
+    let response = acp.begin_prompt("! echo hi").await.unwrap();
+    assert_eq!(response["stopReason"], json!("end_turn"));
+    let updates = acp.turn_updates();
+    let completed =
+        updates.iter().find(|item| item["update"]["sessionUpdate"] == "tool_call_update").expect("completed tool call");
+    assert_eq!(completed["update"]["content"][0]["content"]["text"], json!("hello from shell"));
+}
+
+// A lone `!` is not a command: it stays a prompt.
+#[tokio::test]
+async fn a_lone_bang_stays_a_prompt() {
+    let acp = start_session(WireOptions::default(), json!({})).await;
+    let response = acp.begin_prompt("!").await.unwrap();
+    assert_eq!(response["stopReason"], json!("end_turn"));
+    assert_eq!(acp.server.state().prompts().len(), 1);
 }
 
 #[tokio::test]

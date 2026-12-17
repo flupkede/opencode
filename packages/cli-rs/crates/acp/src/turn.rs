@@ -1,6 +1,7 @@
 //! Each prompt runs in its own task so it can settle and respond after cancellation. A background follower tracks
 //! unfinished children and the parent turns their reports start. The next prompt inherits those children.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,7 +14,7 @@ use opencode_api::events::CONNECTED;
 use opencode_api::generated::{
     PromptInputFileAttachment, SessionCommandInput, SessionCompactInput, SessionGetInput, SessionID,
     SessionInboxDelivery, SessionInterruptInput, SessionListInput, SessionMessageID, SessionPromptInput,
-    SessionSyntheticInput, SessionsCursor,
+    SessionShellInput, SessionSyntheticInput, SessionsCursor, V2Event,
 };
 use opencode_util::lock;
 use serde_json::{Value, json};
@@ -31,7 +32,9 @@ use crate::error::Failure;
 use crate::permission;
 use crate::prompt::{self, Prepared};
 use crate::sessions::{Attached, Sessions};
+use crate::tools;
 use crate::translate::{self, Output, StartKind, Terminal, TurnContext, TurnState};
+use crate::update::{Input, Kind, ToolCallContent, ToolCallUpdate, Update};
 
 /// Core acknowledges an interrupt before its cleanup settles, and its shell tool waits 3 s before SIGKILL.
 pub const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -249,6 +252,8 @@ impl Turns {
             .await;
         let exit = if cancel.is_cancelled() {
             Exit::Interrupted
+        } else if prepared.shell.is_some() {
+            self.execute_shell(&attached, &prepared, &turn, cancel).await
         } else {
             self.execute(&attached, &prepared, &turn, cancel).await
         };
@@ -368,6 +373,147 @@ impl Turns {
                 Exit::Interrupted
             }
         }
+    }
+
+    /// A `!command` prompt runs as a user shell command through the session's shell endpoint — the path the TUI
+    /// composer's escape uses — instead of a model prompt. The server runs it in the session cwd and reports the
+    /// output through `session.shell.ended`, which this turn forwards as the tool call the client shows. Like the
+    /// TUI's escape it asks no permission: the user typed the command.
+    async fn execute_shell(
+        self: &Arc<Self>,
+        attached: &Arc<Attached>,
+        prepared: &Prepared,
+        turn: &Turn,
+        cancel: &CancellationToken,
+    ) -> Exit {
+        let command = prepared.shell.as_deref().unwrap_or_default();
+        let mut map = Input::new();
+        map.insert("command".to_owned(), json!(command));
+        let input = Arc::new(map);
+        let tool_id = format!("shell_{}", opencode_api::id::ascending());
+        let call = tools::pending_tool_call(
+            Cow::Owned(tool_id.clone()),
+            "bash",
+            &input,
+            None,
+            Some(&format!("! {command}")),
+            &turn.ctx.cwd,
+        );
+        if let Err(failure) = self.connection.session_update(&turn.ctx.session_id, &Update::from(Kind::ToolCall(call)))
+        {
+            return Exit::Failed(failure);
+        }
+        // The shell call blocks until the command ends, and the ended event carries its output. Watch both, so a
+        // stream hiccup cannot hang the turn on a command that already finished. The response carries no shell id,
+        // so correlate through the started events published after the call began: a background shell from an
+        // earlier turn started before it and cannot complete this call.
+        let (done_sender, mut done) = watch::channel(None);
+        let client = self.client.clone();
+        let session_id = attached.id.clone();
+        let command_owned = command.to_owned();
+        tokio::spawn(async move {
+            let result = check(
+                client
+                    .session_shell(&SessionShellInput {
+                        session_id: SessionID(session_id),
+                        id: None,
+                        command: command_owned,
+                    })
+                    .await,
+            )
+            .map(|_| ());
+            done_sender.send_replace(Some(result));
+        });
+        let mut mine = std::collections::HashSet::new();
+        let mut output: Option<String> = None;
+        let mut exit: Option<f64> = None;
+        let ended_of = |event: &translate::Event,
+                        mine: &std::collections::HashSet<String>|
+         -> Option<(String, String, Option<f64>)> {
+            let V2Event::SessionShellEnded(ended) = &event.event else { return None };
+            if ended.data.session_id.as_str() != attached.id.as_str() {
+                return None;
+            }
+            let id = ended.data.shell.id.as_str().to_owned();
+            // An unknown id belongs to a shell this call did not start (a leftover background job) unless no
+            // started event named this call's shell yet, where the matching command is the only witness.
+            let ours = mine.contains(&id) || (mine.is_empty() && ended.data.shell.command.as_str() == command);
+            ours.then(|| (id, ended.data.output.output.clone(), ended.data.shell.exit))
+        };
+        let call = loop {
+            tokio::select! {
+                event = take(&turn.subscription) => match event {
+                    Ok(event) => {
+                        if let V2Event::SessionShellStarted(started) = &event.event
+                            && started.data.session_id.as_str() == attached.id.as_str()
+                            && started.data.shell.command.as_str() == command
+                        {
+                            mine.insert(started.data.shell.id.as_str().to_owned());
+                        }
+                        if let Some((_, shell_output, shell_exit)) = ended_of(&event, &mine) {
+                            output = Some(shell_output);
+                            exit = shell_exit;
+                        }
+                    }
+                    Err(failure) => return Exit::Failed(failure),
+                },
+                changed = done.changed() => {
+                    if changed.is_err() {
+                        return Exit::Failed(Failure::ServerUnavailable);
+                    }
+                    break done.borrow().clone();
+                }
+                () = cancel.cancelled() => return Exit::Interrupted,
+            }
+        };
+        match call {
+            Some(Ok(())) => {}
+            Some(Err(failure)) => return Exit::Failed(failure),
+            None => return Exit::Failed(Failure::ServerUnavailable),
+        }
+        // The response can beat the SSE delivery of the ended event; give it a moment rather than dropping the
+        // output.
+        if output.is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while output.is_none() {
+                    match take(&turn.subscription).await {
+                        Ok(event) => {
+                            if let V2Event::SessionShellStarted(started) = &event.event
+                                && started.data.session_id.as_str() == attached.id.as_str()
+                                && started.data.shell.command.as_str() == command
+                            {
+                                mine.insert(started.data.shell.id.as_str().to_owned());
+                            }
+                            if let Some((_, shell_output, shell_exit)) = ended_of(&event, &mine) {
+                                output = Some(shell_output);
+                                exit = shell_exit;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .await;
+        }
+        let failed = exit.is_some_and(|code| code != 0.0);
+        let content =
+            output.filter(|output| !output.is_empty()).map(|output| vec![ToolCallContent::text(Cow::Owned(output))]);
+        let update = ToolCallUpdate {
+            tool_call_id: Cow::Owned(tool_id),
+            status: if failed { "failed" } else { "completed" },
+            kind: Some("execute"),
+            title: None,
+            locations: Vec::new(),
+            raw_input: None,
+            content,
+            raw_output: None,
+        };
+        if let Err(failure) =
+            self.connection.session_update(&turn.ctx.session_id, &Update::from(Kind::ToolCallUpdate(update)))
+        {
+            return Exit::Failed(failure);
+        }
+        Exit::Done(Terminal::Succeeded)
     }
 
     /// `_session/steering`: redirects a running turn; an idle session is left alone so a steer never starts a turn.

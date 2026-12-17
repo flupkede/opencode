@@ -27,6 +27,9 @@ pub struct Prepared {
     pub synthetic: Vec<String>,
     pub slash: Option<Slash>,
     pub command: Option<CommandInfo>,
+    /// A `!command` prompt runs as a user shell command instead of a model prompt, like the
+    /// TUI composer's escape. `Some` holds the command text after the `!`.
+    pub shell: Option<String>,
     /// A `/skill` prompt sends its text with the skill attached, as an `@skill` mention does elsewhere.
     pub skills: Vec<PromptInputSkillAttachment>,
 }
@@ -56,6 +59,7 @@ pub async fn prepare(catalog: &Catalog, content: &[Value]) -> Result<Prepared, F
         .collect::<Vec<_>>()
         .join("\n");
     let slash = detect_slash_command(&text);
+    let shell = shell_command(&text);
     let id = opencode_api::id::message();
     let command =
         slash.as_ref().and_then(|slash| catalog.commands.iter().find(|command| command.name == slash.name).cloned());
@@ -81,6 +85,7 @@ pub async fn prepare(catalog: &Catalog, content: &[Value]) -> Result<Prepared, F
             })
             .collect(),
         command,
+        shell,
         skills: catalog
             .skills
             .iter()
@@ -123,4 +128,11 @@ fn detect_slash_command(text: &str) -> Option<Slash> {
     let name = rest.split(is_whitespace).next().filter(|name| !name.is_empty())?;
     let args = rest[name.len()..].split(is_whitespace).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
     Some(Slash { name: name.to_owned(), args })
+}
+
+/// A prompt that starts with `!` (and carries a command after it) is a user shell command. A lone
+/// `!` stays a prompt.
+fn shell_command(text: &str) -> Option<String> {
+    let rest = text.trim_matches(is_whitespace).strip_prefix('!')?.trim_matches(is_whitespace);
+    (!rest.is_empty()).then(|| rest.to_owned())
 }

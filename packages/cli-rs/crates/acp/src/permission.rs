@@ -58,11 +58,16 @@ pub async fn ask(input: &Input) -> Result<String, Failure> {
         .or_else(|| input.child.as_ref().and_then(|child| child.title.clone()));
     let mut call =
         pending_tool_call(Cow::Owned(tool_call_id), tool_name, &tool_input, None, title.as_deref(), &input.cwd);
-    // A detailed title replaces the permission title, and with it a child's prefix.
+    // A detailed title replaces the permission title, and with it a child's prefix — but only where the call
+    // says more than the permission title does (a webfetch's URL, an execute's args). A read's detailed title
+    // repeats the path the permission title already names.
     if input.child.is_some()
+        && tool_kind(tool_name) != ToolKind::Read
         && let Some(detailed) = detailed_title(tool_name, &tool_input, None)
     {
         call.title = child::prefix_title(input.child.as_deref(), &detailed);
+    } else if let Some(title) = title {
+        call.title = title;
     }
     if input.tool.is_none() {
         call.name = None;

@@ -137,6 +137,36 @@ pub fn background_shell(session_id: &str, shell_id: &str) -> Vec<Value> {
     ]
 }
 
+pub fn shell_info(shell_id: &str, command: &str, exit: Option<f64>) -> Value {
+    let mut shell = json!({
+        "id": shell_id, "status": "running", "command": command, "cwd": "/workspace",
+        "shell": "bash", "file": "", "metadata": {}, "time": { "started": 0 },
+    });
+    if let Some(exit) = exit {
+        shell["status"] = json!("exited");
+        shell["exit"] = json!(exit);
+        shell["time"]["completed"] = json!(1);
+    }
+    shell
+}
+
+pub fn shell_started(session_id: &str, shell_id: &str, command: &str) -> Value {
+    durable_event(
+        "session.shell.started",
+        json!({ "sessionID": session_id, "shell": shell_info(shell_id, command, None) }),
+    )
+}
+
+pub fn shell_ended(session_id: &str, shell_id: &str, command: &str, exit: f64, output: &str) -> Value {
+    durable_event(
+        "session.shell.ended",
+        json!({
+            "sessionID": session_id, "shell": shell_info(shell_id, command, Some(exit)),
+            "output": { "output": output, "cursor": 0, "size": output.len(), "truncated": false },
+        }),
+    )
+}
+
 /// A finished shell's notice. A background job's carries its job ID; a user's shell command's has none.
 pub fn shell_notice(session_id: &str, inbox_id: &str, shell_id: &str, job: bool) -> Value {
     let mut metadata = json!({ "source": "shell", "shellID": shell_id });
@@ -328,10 +358,16 @@ pub struct CommandCall {
     pub text: String,
 }
 
+pub struct ShellCall {
+    pub session_id: String,
+    pub command: String,
+}
+
 #[derive(Clone, Default)]
 pub struct WireOptions {
     pub on_prompt: Option<Hook<PromptCall>>,
     pub on_command: Option<Hook<CommandCall>>,
+    pub on_shell: Option<Hook<ShellCall>>,
     pub on_interrupt: Option<Hook<String>>,
     pub on_form_cancel: Option<Hook<(String, String)>>,
     pub on_form_reply: Option<Hook<Value>>,
@@ -628,6 +664,26 @@ impl Server {
                     }
                     // The server expands the command into a prompt under its own inbox id.
                     None => turn(&session_id, &format!("msg_command_{count}"), Vec::new()),
+                };
+                self.send(&events);
+                no_content()
+            }
+            ("POST", ["api", "session", id, "shell"]) => {
+                let session_id = (*id).to_owned();
+                let mut submission = json!({ "kind": "shell", "sessionID": session_id });
+                merge(&mut submission, &body);
+                self.state().submissions.push(submission);
+                self.changed();
+                let command = body["command"].as_str().unwrap_or_default().to_owned();
+                let events = match &self.options.on_shell {
+                    Some(hook) => hook(ShellCall { session_id: session_id.clone(), command: command.clone() }).await,
+                    // The server publishes started and ended around the command it runs.
+                    None => {
+                        vec![
+                            shell_started(&session_id, "shell_test", &command),
+                            shell_ended(&session_id, "shell_test", &command, 0.0, "done"),
+                        ]
+                    }
                 };
                 self.send(&events);
                 no_content()
